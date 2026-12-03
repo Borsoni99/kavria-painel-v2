@@ -110,3 +110,46 @@ async def test_tv_snapshot_requires_key():
         assert (await c.get("/api/tv/snapshot")).status_code == 401
         ok = await c.get("/api/tv/snapshot?key=chave-tv")
     assert ok.status_code == 200 and "channels" in ok.json()
+
+
+def _mock_summaries(ml_ads: float = 10.0):
+    respx.get(f"{API}/vendas/resumo").mock(return_value=httpx.Response(200, json={
+        "faturamento": 1000.0, "pedidos": 10, "ticket_medio": 100.0, "unidades": 10, "lucro": 290.0,
+        "margem_pct": 30.0, "imposto": 40.0, "previsao_mes": 3000.0,
+        "ads": {"ml": ml_ads, "shopee": 0, "amazon": 0, "margem_pos_ads_pct": 29.0},
+        "por_marketplace": [], "serie_diaria": [], "top_produtos": [], "avisos": []}))
+    respx.get(f"{API}/ads/resumo").mock(return_value=httpx.Response(200, json={"totais": {
+        "gasto_total": ml_ads, "receita_ads_total": 80.0, "acos_pct": 12.5, "roas": 8.0, "participacao_ads_pct": 1.0,
+        "por_marketplace": [{"marketplace": "Mercado Livre", "gasto": ml_ads, "receita_ads": 80.0}]}}))
+
+
+@respx.mock
+async def test_live_ml_ads_from_v1_replace_jodda_until_yesterday():
+    """Jodda: Ads do ML até ontem (R$ 10). Painel v1: ao vivo, com hoje (R$ 25). Vale o do v1."""
+    respx.get(f"{API}/pedidos").mock(return_value=page([line("1", total=1000, lucro=300)]))
+    _mock_summaries(ml_ads=10.0)
+    v1 = respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(200, json={
+        "month": TODAY.strftime("%Y-%m"), "ads": {"disponivel": True, "investimento_c": 2500, "receita_ads_c": 12000}}))
+    await sync_orders()
+    done = await refresh_summaries()
+    assert done["v1_ads"] is True and v1.calls[0].request.url.params["key"] == "chave-v1"
+    async with SessionLocal() as s:
+        d = await tv_data(s, now_utc())
+    t, a = d["totals"], d["ads"]
+    assert t["lucro_antes_ads_c"] == 30000  # 290 + 10 que a Jodda já tinha descontado
+    assert t["lucro_c"] == 30000 - 2500 and t["margem_pos_ads_bp"] == round(27500 * 10000 / 100000)
+    assert a["fonte_ml"] == "ao vivo" and a["investimento_c"] == 2500 and a["receita_ads_c"] == 12000
+    assert a["tacos_bp"] == 250 and a["roas_x100"] == 480
+    assert {c["marketplace"]: c["ads_c"] for c in d["channels"]}["Mercado Livre"] == 2500
+
+
+@respx.mock
+async def test_v1_down_falls_back_to_jodda():
+    respx.get(f"{API}/pedidos").mock(return_value=page([line("1", total=1000, lucro=300)]))
+    _mock_summaries(ml_ads=10.0)
+    respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(502))
+    await sync_orders()
+    assert (await refresh_summaries())["v1_ads"] is False
+    async with SessionLocal() as s:
+        d = await tv_data(s, now_utc())
+    assert d["ads"]["fonte_ml"] == "jodda" and d["ads"]["investimento_c"] == 1000 and d["totals"]["lucro_c"] == 29000

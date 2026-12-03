@@ -25,7 +25,7 @@ type Snapshot = {
     falta_por_dia_c: number | null; dias_restantes: number };
   hoje: { bruto_c: number; vendas: number; ticket_medio_c: number | null; lucro_c: number; margem_bp: number | null };
   ads: { disponivel: boolean; investimento_c: number; receita_ads_c: number | null; acos_bp: number | null; roas_x100: number | null;
-    tacos_bp: number | null; por_canal: { marketplace: string; gasto_c: number }[] };
+    tacos_bp: number | null; por_canal: { marketplace: string; gasto_c: number }[]; fonte_ml?: "ao vivo" | "jodda" };
   channels: Channel[];
   rolling: { day: string; total_c: number; lucro_c: number; por_canal: Record<string, number> }[];
   feed: FeedItem[];
@@ -312,7 +312,10 @@ function AdsCard({ data }: { data: Snapshot }) {
             <div><div className="tv-label-sm">TACOS</div><div className="tv-stat-value">{pctTv(a.tacos_bp)}</div></div>
             <div><div className="tv-label-sm">ROAS</div><div className="tv-stat-value">{roas(a.roas_x100)}</div></div>
           </div>
-          <div className="tv-note">{a.por_canal.length ? a.por_canal.map((c) => `${chName(c.marketplace)} ${brl(c.gasto_c)}`).join(" · ") : "sem gasto no mês"}</div>
+          <div className="tv-note">
+            {a.por_canal.length ? a.por_canal.map((c) => `${chName(c.marketplace)} ${brl(c.gasto_c)}`).join(" · ") : "sem gasto no mês"}
+            {a.fonte_ml === "jodda" && " · ML até ontem"}
+          </div>
         </>
       )}
     </div>

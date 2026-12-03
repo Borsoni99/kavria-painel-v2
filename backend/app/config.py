@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     # Primeiro dia que a carga histórica busca (a Jodda só tem dados a partir de nov/2026)
     backfill_from: str = "2026-11-01"
 
+    # Ads do Mercado Livre AO VIVO vindo do painel v1 (mesmo servidor/rede). A Jodda só soma o Ads
+    # depois que o dia fecha; o v1 lê do ML a cada 30 min. Sem chave, usa o número da Jodda.
+    v1_snapshot_url: str = "http://app:8000/api/tv/snapshot"
+    v1_tv_key: str = ""
+
     public_base_url: str = ""
     app_secret: str = ""
     admin_password: str = ""

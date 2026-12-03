@@ -10,6 +10,8 @@ import asyncio
 import logging
 from datetime import date, datetime, timedelta
 
+import httpx
+
 from sqlalchemy import func, select
 
 from app.config import TZ, get_settings
@@ -166,9 +168,37 @@ async def refresh_summaries(keys: list[str] | None = None) -> dict:
                 row.fetched_at = now_utc()
             await session.commit()
         done[key] = True
+    done["v1_ads"] = await refresh_v1_ads()
     await set_state("summaries_last", {"at": now_utc().isoformat()})
     broadcaster.publish("metrics", {"reason": "summaries"})
     return done
+
+
+async def refresh_v1_ads() -> bool:
+    """Ads do Mercado Livre do mês, ao vivo, lido do painel v1. Falha aqui nunca derruba a Jodda."""
+    s = get_settings()
+    if not s.v1_tv_key:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(s.v1_snapshot_url, params={"key": s.v1_tv_key})
+        resp.raise_for_status()
+        snap = resp.json()
+        ads = snap.get("ads") or {}
+        data = {"month": snap.get("month"), "investimento_c": int(ads.get("investimento_c") or 0),
+                "receita_ads_c": ads.get("receita_ads_c"), "disponivel": bool(ads.get("disponivel"))}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Ads ao vivo do painel v1 indisponível (fica o da Jodda): %r", exc)
+        return False
+    async with SessionLocal() as session:
+        row = await session.get(JoddaSnapshot, "v1_ads")
+        if row is None:
+            session.add(JoddaSnapshot(key="v1_ads", data=data))
+        else:
+            row.data = data
+            row.fetched_at = now_utc()
+        await session.commit()
+    return True
 
 
 async def _loop(name: str, fn, interval: int) -> None:

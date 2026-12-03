@@ -1,5 +1,6 @@
 import os
 import tempfile
+from datetime import date
 from pathlib import Path
 
 # Configuração isolada ANTES de importar o app (engine e settings são criados no import).
@@ -10,9 +11,12 @@ os.environ.update(
         "APP_SECRET": "x" * 48,
         "JODDA_API_KEY": "jda_teste",
         "JODDA_API_BASE": "https://api.jodda.test/v1",
-        "BACKFILL_FROM": "2026-11-01",
+        # Carga dos testes = mês corrente (uma busca só, em qualquer mês que os testes rodem)
+        "BACKFILL_FROM": date.today().replace(day=1).isoformat(),
         "ADMIN_PASSWORD": "senha-teste",
         "TV_ACCESS_KEY": "chave-tv",
+        "V1_TV_KEY": "chave-v1",
+        "V1_SNAPSHOT_URL": "http://v1.test/api/tv/snapshot",
         "WORKERS_ENABLED": "true",
         "PUBLIC_BASE_URL": "",
     }
