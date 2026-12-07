@@ -53,7 +53,10 @@ if (-not (Test-Path $KeyCopy) -or (Get-FileHash $KeyCopy).Hash -ne (Get-FileHash
 $SshOpts = @("-i", $KeyCopy, "-o", "StrictHostKeyChecking=accept-new", "-o", "ServerAliveInterval=30")
 
 function Invoke-Remote([string]$Command) {
-  & ssh @SshOpts $Remote $Command
+  # O docker escreve progresso no stderr; no PowerShell 5.1 com "Stop" isso abortaria o deploy.
+  # O que vale é o código de saída do ssh.
+  $ErrorActionPreference = "Continue"
+  & ssh @SshOpts $Remote $Command 2>&1 | ForEach-Object { "$_" }
   if ($LASTEXITCODE -ne 0) { throw "Falhou no servidor: $Command" }
 }
 function Send-Files([string[]]$Files) {

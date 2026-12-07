@@ -7,9 +7,9 @@ from sqlalchemy import func, select
 
 from app.config import TZ
 from app.db import SessionLocal
-from app.finance.tv_data import tv_data
+from app.finance.tv_data import projection, tv_data
 from app.models import JoddaSnapshot, MonthlyGoal, OrderLine
-from app.sources.jodda.sync import refresh_summaries, sync_orders
+from app.sources.jodda.sync import refresh_summaries, refresh_v1, sync_orders
 from app.state import get_state
 from app.utils import now_utc
 from tests.conftest import API
@@ -93,7 +93,9 @@ async def test_tv_data_combines_jodda_kpis_and_channels():
     t = d["totals"]
     assert t["faturamento_c"] == 35000 and t["lucro_c"] == 9000 and t["lucro_antes_ads_c"] == 10000
     assert t["margem_bp"] == 2857 and t["margem_pos_ads_bp"] == 2571 and t["cancelados_mes"] == 1
-    assert d["goal"]["atingido_bp"] == 3500 and d["goal"]["projecao_c"] == 100000
+    # projeção = fórmula do painel v1 (só há vendas hoje: dias completos zerados)
+    assert d["goal"]["atingido_bp"] == 3500 and d["goal"]["projecao_c"] == (None if TODAY.day == 1 else 35000)
+    assert d["fonte_ml"] == "jodda"
     ch = {c["marketplace"]: c for c in d["channels"]}
     assert ch["Mercado Livre"]["faturamento_c"] == 30000 and ch["Mercado Livre"]["pedidos"] == 2
     assert ch["Shopee"]["faturamento_c"] == 5000  # cancelado fora
@@ -123,24 +125,50 @@ def _mock_summaries(ml_ads: float = 10.0):
         "por_marketplace": [{"marketplace": "Mercado Livre", "gasto": ml_ads, "receita_ads": 80.0}]}}))
 
 
+def _v1_snapshot(ads_c: int = 2500) -> dict:
+    now_ts = now_utc().astimezone(TZ).isoformat()
+    days = [{"day": (TODAY.replace(day=1) + timedelta(days=i)).isoformat(), "bruto_c": 10000, "lucro_c": 4000, "vendas": 1}
+            for i in range(TODAY.day - 1)] + [{"day": TODAY.isoformat(), "bruto_c": 20000, "lucro_c": 8000, "vendas": 2}]
+    return {
+        "month": TODAY.strftime("%Y-%m"),
+        "totals": {"bruto_c": 80000, "vendas": 5, "canceladas": 1, "lucro_c": 30000, "imposto_c": 4000},
+        "hoje": {"bruto_c": 20000, "vendas": 2, "lucro_c": 8000},
+        "daily": days, "rolling": days,
+        "feed": [{"order_id": "200001", "grupo": "p1", "ts": now_ts, "title": "Capa", "sku": "ACSC", "qtd": 1,
+                  "bruto_c": 10000, "lucro_c": 4000, "margem_bp": 4000, "logistic_type": "fulfillment"}],
+        "ads": {"disponivel": True, "investimento_c": ads_c, "receita_ads_c": 12000},
+    }
+
+
 @respx.mock
-async def test_live_ml_ads_from_v1_replace_jodda_until_yesterday():
-    """Jodda: Ads do ML até ontem (R$ 10). Painel v1: ao vivo, com hoje (R$ 25). Vale o do v1."""
-    respx.get(f"{API}/pedidos").mock(return_value=page([line("1", total=1000, lucro=300)]))
+async def test_mercado_livre_live_from_v1_replaces_jodda():
+    """ML inteiro vem do painel v1 (a Jodda atrasa, não vê cancelamento e soma frete); os outros canais, da Jodda."""
+    respx.get(f"{API}/pedidos").mock(return_value=page([
+        line("1", total=1000, lucro=300),  # ML pela Jodda: ignorado com o v1 no ar
+        line("2", mk="Shopee", total=50, lucro=20, hour=0),
+    ]))
     _mock_summaries(ml_ads=10.0)
-    v1 = respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(200, json={
-        "month": TODAY.strftime("%Y-%m"), "ads": {"disponivel": True, "investimento_c": 2500, "receita_ads_c": 12000}}))
+    v1 = respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(200, json=_v1_snapshot()))
     await sync_orders()
-    done = await refresh_summaries()
-    assert done["v1_ads"] is True and v1.calls[0].request.url.params["key"] == "chave-v1"
+    await refresh_summaries()
+    assert await refresh_v1() is True and v1.calls[0].request.url.params["key"] == "chave-v1"
     async with SessionLocal() as s:
         d = await tv_data(s, now_utc())
-    t, a = d["totals"], d["ads"]
-    assert t["lucro_antes_ads_c"] == 30000  # 290 + 10 que a Jodda já tinha descontado
-    assert t["lucro_c"] == 30000 - 2500 and t["margem_pos_ads_bp"] == round(27500 * 10000 / 100000)
+    t, a, h = d["totals"], d["ads"], d["hoje"]
+    ch = {c["marketplace"]: c for c in d["channels"]}
+    assert d["fonte_ml"] == "ao vivo" and ch["Mercado Livre"]["fonte"] == "ao vivo"
+    assert (ch["Mercado Livre"]["faturamento_c"], ch["Mercado Livre"]["pedidos"], ch["Mercado Livre"]["hoje_c"]) == (80000, 5, 20000)
+    assert t["faturamento_c"] == 85000 and t["pedidos"] == 6 and t["cancelados_mes"] == 1
+    assert t["lucro_antes_ads_c"] == 32000 and t["lucro_c"] == 32000 - 2500 and t["margem_bp"] == round(32000 * 10000 / 85000)
+    assert h["bruto_c"] == 25000 and h["vendas"] == 3 and h["lucro_c"] == 10000
     assert a["fonte_ml"] == "ao vivo" and a["investimento_c"] == 2500 and a["receita_ads_c"] == 12000
-    assert a["tacos_bp"] == 250 and a["roas_x100"] == 480
-    assert {c["marketplace"]: c["ads_c"] for c in d["channels"]}["Mercado Livre"] == 2500
+    assert a["tacos_bp"] == round(2500 * 10000 / 85000) and a["roas_x100"] == 480
+    assert d["feed"][0]["order_id"] == "Mercado Livre:200001" and {f["marketplace"] for f in d["feed"]} == {"Mercado Livre", "Shopee"}
+    assert d["rolling"][-1]["por_canal"]["Mercado Livre"] == 20000 and d["rolling"][-1]["por_canal"]["Shopee"] == 5000
+    if TODAY.day > 1:  # média dos dias completos (só ML: R$ 100/dia) × dias restantes depois de hoje
+        from app.finance.tv_data import _month_bounds
+        last = _month_bounds(TODAY)[1]
+        assert d["goal"]["projecao_c"] == 85000 + 10000 * (last - TODAY).days
 
 
 @respx.mock
@@ -149,7 +177,18 @@ async def test_v1_down_falls_back_to_jodda():
     _mock_summaries(ml_ads=10.0)
     respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(502))
     await sync_orders()
-    assert (await refresh_summaries())["v1_ads"] is False
+    await refresh_summaries()
+    assert await refresh_v1() is False
     async with SessionLocal() as s:
         d = await tv_data(s, now_utc())
-    assert d["ads"]["fonte_ml"] == "jodda" and d["ads"]["investimento_c"] == 1000 and d["totals"]["lucro_c"] == 29000
+    assert d["fonte_ml"] == "jodda" and d["ads"]["fonte_ml"] == "jodda"
+    assert d["ads"]["investimento_c"] == 1000 and d["totals"]["lucro_c"] == 29000 and d["totals"]["faturamento_c"] == 100000
+    assert {c["marketplace"]: c["faturamento_c"] for c in d["channels"]}["Mercado Livre"] == 100000
+
+
+def test_projection_matches_v1_formula():
+    from datetime import date
+    first, last = date(2026, 12, 1), date(2026, 12, 31)
+    daily = {date(2026, 12, 1): 2000, date(2026, 12, 2): 4000, date(2026, 12, 3): 1000}
+    assert projection(first, last, date(2026, 12, 3), daily, 7000) == 7000 + 3000 * 28
+    assert projection(first, last, date(2026, 12, 1), daily, 2000) is None

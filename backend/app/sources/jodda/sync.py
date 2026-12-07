@@ -168,14 +168,20 @@ async def refresh_summaries(keys: list[str] | None = None) -> dict:
                 row.fetched_at = now_utc()
             await session.commit()
         done[key] = True
-    done["v1_ads"] = await refresh_v1_ads()
     await set_state("summaries_last", {"at": now_utc().isoformat()})
     broadcaster.publish("metrics", {"reason": "summaries"})
     return done
 
 
-async def refresh_v1_ads() -> bool:
-    """Ads do Mercado Livre do mês, ao vivo, lido do painel v1. Falha aqui nunca derruba a Jodda."""
+def _v1_days(rows) -> list[dict]:
+    return [{"day": r["day"], "bruto_c": int(r.get("bruto_c") or 0), "lucro_c": int(r.get("lucro_c") or 0),
+             "vendas": int(r.get("vendas") or 0)} for r in rows or [] if r.get("day")]
+
+
+async def refresh_v1() -> bool:
+    """Mercado Livre AO VIVO, lido do painel v1 (mesmo servidor): mês, hoje, dia a dia, últimas vendas e Ads.
+    A Jodda chega com até 2 h de atraso, não vê cancelamentos e soma o frete pago pelo comprador.
+    Falha aqui nunca derruba a Jodda: a TV volta para os números dela."""
     s = get_settings()
     if not s.v1_tv_key:
         return False
@@ -184,20 +190,34 @@ async def refresh_v1_ads() -> bool:
             resp = await client.get(s.v1_snapshot_url, params={"key": s.v1_tv_key})
         resp.raise_for_status()
         snap = resp.json()
-        ads = snap.get("ads") or {}
-        data = {"month": snap.get("month"), "investimento_c": int(ads.get("investimento_c") or 0),
-                "receita_ads_c": ads.get("receita_ads_c"), "disponivel": bool(ads.get("disponivel"))}
+        t, h, ads = snap.get("totals") or {}, snap.get("hoje") or {}, snap.get("ads") or {}
+        data = {
+            "month": snap.get("month"),
+            "totals": {k: int(t.get(k) or 0) for k in ("bruto_c", "vendas", "canceladas", "lucro_c", "imposto_c")},
+            "hoje": {k: int(h.get(k) or 0) for k in ("bruto_c", "vendas", "lucro_c")},
+            "daily": _v1_days(snap.get("daily")),
+            "rolling": _v1_days(snap.get("rolling")),
+            "feed": [{k: f.get(k) for k in ("order_id", "grupo", "ts", "title", "sku", "qtd", "bruto_c", "lucro_c",
+                                             "margem_bp", "logistic_type")} for f in snap.get("feed") or []],
+            "ads": {"disponivel": bool(ads.get("disponivel")), "investimento_c": int(ads.get("investimento_c") or 0),
+                    "receita_ads_c": ads.get("receita_ads_c")},
+        }
     except Exception as exc:  # noqa: BLE001
-        log.warning("Ads ao vivo do painel v1 indisponível (fica o da Jodda): %r", exc)
+        log.warning("Painel v1 indisponível (Mercado Livre fica com a Jodda): %r", exc)
         return False
     async with SessionLocal() as session:
-        row = await session.get(JoddaSnapshot, "v1_ads")
+        row = await session.get(JoddaSnapshot, "v1")
+        changed = row is None or row.data != data
+        old_ids = set() if row is None else {f.get("order_id") for f in (row.data or {}).get("feed") or []}
         if row is None:
-            session.add(JoddaSnapshot(key="v1_ads", data=data))
+            session.add(JoddaSnapshot(key="v1", data=data))
         else:
             row.data = data
             row.fetched_at = now_utc()
         await session.commit()
+    if changed:
+        new_sale = any(f.get("order_id") not in old_ids for f in data["feed"])
+        broadcaster.publish("sale" if new_sale else "metrics", {"reason": "v1"})
     return True
 
 
@@ -216,6 +236,10 @@ async def _loop(name: str, fn, interval: int) -> None:
 
 async def orders_loop() -> None:
     await _loop("pedidos", sync_orders, get_settings().orders_interval_seconds)
+
+
+async def v1_loop() -> None:
+    await _loop("painel v1", refresh_v1, get_settings().v1_interval_seconds)
 
 
 async def summaries_loop() -> None:

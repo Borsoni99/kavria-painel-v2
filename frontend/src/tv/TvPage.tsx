@@ -17,7 +17,7 @@ type FeedItem = {
   bruto_c: number; lucro_c: number; margem_bp: number | null; logistic_type: string | null;
 };
 type Snapshot = {
-  month: string; today: string; build: string;
+  month: string; today: string; build: string; fonte_ml?: "ao vivo" | "jodda";
   settings: { margin_green_bp: number; margin_yellow_bp: number; sound_enabled: boolean; sound_threshold_c: number; sound_volume: number };
   totals: { faturamento_c: number; pedidos: number; ticket_medio_c: number | null; lucro_c: number | null; lucro_antes_ads_c: number | null;
     margem_bp: number | null; margem_pos_ads_bp: number | null; cancelados_mes: number };
@@ -216,6 +216,7 @@ function Header({ data, online, now, soundBlocked }: { data: Snapshot; online: b
         <div className="tv-alerts">
           <span className="v2-tag">Multicanal</span>
           {soundBlocked && <span className="tv-pill tv-pill-warn">🔇 Som: aperte OK no controle</span>}
+          {data.fonte_ml === "jodda" && <span className="tv-pill tv-pill-warn">Mercado Livre pela Jodda (atrasado)</span>}
         </div>
       </div>
       <img className="tv-logo" src={logoUrl} alt="Kavria" />
@@ -245,7 +246,7 @@ function MonthCard({ data }: { data: Snapshot }) {
             <div className="tv-label-sm">Projeção</div>
             <div className="tv-stat-value">{brl(g.projecao_c)}</div>
             <div className="tv-stat-note" style={g.projecao_bp !== null && g.projecao_bp >= 10000 ? { color: "var(--good)", fontWeight: 600 } : undefined}>
-              {g.projecao_bp !== null ? `${g.projecao_bp >= 10000 ? "✓ " : ""}${pctTv(g.projecao_bp, 0)} da meta` : "previsão da Jodda"}
+              {g.projecao_bp !== null ? `${g.projecao_bp >= 10000 ? "✓ " : ""}${pctTv(g.projecao_bp, 0)} da meta` : "no ritmo do mês"}
             </div>
           </div>
           <div>

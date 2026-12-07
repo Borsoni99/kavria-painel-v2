@@ -19,7 +19,7 @@ from app.config import DATA_DIR, FRONTEND_DIST, get_settings
 from app.migrate import run_migrations
 from app.security import new_secret
 from app.sources.jodda.client import jodda
-from app.sources.jodda.sync import orders_loop, summaries_loop
+from app.sources.jodda.sync import orders_loop, summaries_loop, v1_loop
 
 log = logging.getLogger("app")
 
@@ -46,7 +46,8 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(run_migrations)
     tasks: list[asyncio.Task] = [asyncio.create_task(tv.hub.run()), asyncio.create_task(backup_loop())]
     if get_settings().workers_enabled:
-        tasks += [asyncio.create_task(orders_loop()), asyncio.create_task(summaries_loop())]
+        tasks += [asyncio.create_task(orders_loop()), asyncio.create_task(summaries_loop()),
+                  asyncio.create_task(v1_loop())]
         log.info("Sincronização com a Jodda ativa")
     else:
         log.warning("WORKERS_ENABLED=false: esta instância não sincroniza com a Jodda")

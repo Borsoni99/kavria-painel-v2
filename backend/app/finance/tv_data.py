@@ -1,8 +1,10 @@
 """Dados da TV multicanal.
 
-KPIs do mês e de hoje: os resumos da Jodda (mesmos números do painel deles — lucro já com Ads,
-margem antes do Ads, previsão do mês). Divisão por canal, gráfico diário e últimas vendas: os
-pedidos guardados (lucro por canal ANTES do Ads, que a Jodda não rateia por pedido).
+Mercado Livre: AO VIVO do painel v1 (mês, hoje, dia a dia, últimas vendas, Ads) — a Jodda chega com
+até 2 h de atraso, não vê cancelamentos e soma o frete pago pelo comprador ao faturamento.
+Shopee, TikTok Shop e Amazon: os pedidos da Jodda guardados aqui (lucro antes do Ads) e o Ads dela.
+Se o painel v1 não responder, tudo volta para os números da Jodda (resumos do mês e de hoje).
+Projeção do mês: a mesma fórmula do painel v1 (realizado + média dos dias completos × dias restantes).
 Valores em centavos (_c) e pontos-base (_bp).
 """
 from collections import defaultdict
@@ -15,12 +17,15 @@ from app.config import TZ
 from app.models import JoddaSnapshot, MonthlyGoal, OrderLine, Setting
 from app.utils import month_key, to_cents
 
-CHANNELS = ["Mercado Livre", "Shopee", "Amazon", "Tiktok Shop"]
+ML = "Mercado Livre"
+CHANNELS = [ML, "Shopee", "Amazon", "Tiktok Shop"]
 DEFAULT_SETTINGS = {
     "margin_green_bp": 2000, "margin_yellow_bp": 1000,
     "sound_enabled": True, "sound_threshold_c": 10000, "sound_volume": 80,
 }
 APPROVED = "Aprovado"
+V1_MAX_AGE_S = 300  # o v1 é lido a cada 30 s; mais velho que isso, considera fora do ar
+FEED_SIZE = 6
 
 
 def bp(num: float | None, den: float | None) -> int | None:
@@ -47,6 +52,20 @@ def _month_bounds(today: date) -> tuple[date, date]:
     return first, nxt - timedelta(days=1)
 
 
+def projection(first: date, last: date, today: date, daily_c: dict[date, int], realized_c: int) -> int | None:
+    """Igual ao painel v1: realizado + média dos dias completos do mês × dias que faltam depois de hoje."""
+    complete = [first + timedelta(days=i) for i in range((today - first).days)]
+    if not complete:
+        return None
+    avg = sum(daily_c.get(d, 0) for d in complete) / len(complete)
+    return round(realized_c + avg * (last - today).days)
+
+
+def _new_channel() -> dict:
+    return {"faturamento_c": 0, "lucro_c": 0, "pedidos": set(), "hoje_c": 0, "hoje_lucro_c": 0,
+            "hoje_pedidos": set(), "imposto_c": 0}
+
+
 async def tv_data(session: AsyncSession, now: datetime) -> dict:
     today = now.astimezone(TZ).date()
     first, last = _month_bounds(today)
@@ -57,18 +76,18 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
     mes, mes_at = await _snap(session, "vendas_mes")
     hoje_s, _ = await _snap(session, "vendas_hoje")
     ads, _ = await _snap(session, "ads_mes")
-    v1_ads, v1_at = await _snap(session, "v1_ads")
-    # Ads do ML ao vivo (painel v1) só vale se for deste mês e recente; senão, o da Jodda (até ontem)
-    live_ml = None
-    fresh = v1_at and (now - datetime.fromisoformat(v1_at)).total_seconds() < 900
-    if v1_ads and v1_ads.get("month") == month_key(first) and v1_ads.get("disponivel") and fresh:
-        live_ml = v1_ads
+    v1, v1_at = await _snap(session, "v1")
+    fresh = v1_at and (now - datetime.fromisoformat(v1_at)).total_seconds() < V1_MAX_AGE_S
+    live = v1 if v1 and v1.get("month") == month_key(first) and fresh else None
+    live_ads = live["ads"] if live and (live.get("ads") or {}).get("disponivel") else None
 
-    # --- pedidos guardados: canal, dia, feed --------------------------------
+    # --- pedidos guardados (Jodda): canal, dia, feed. Com o v1 no ar, o ML sai daqui. ----------------
     since = min(first, today - timedelta(days=29))
     lines = list((await session.execute(
         select(OrderLine).where(OrderLine.day >= since).order_by(OrderLine.sale_ts))).scalars())
-    by_ch = {c: {"faturamento_c": 0, "lucro_c": 0, "pedidos": set(), "hoje_c": 0, "hoje_pedidos": set()} for c in CHANNELS}
+    if live:
+        lines = [ln for ln in lines if ln.marketplace != ML]
+    by_ch = {c: _new_channel() for c in CHANNELS}
     daily = defaultdict(lambda: defaultdict(int))
     daily_lucro = defaultdict(int)
     cancel_month = 0
@@ -80,19 +99,36 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
         daily[ln.day][ln.marketplace] += ln.total_c
         daily_lucro[ln.day] += ln.lucro_c
         if first <= ln.day <= last:
-            ch = by_ch.setdefault(ln.marketplace, {"faturamento_c": 0, "lucro_c": 0, "pedidos": set(), "hoje_c": 0, "hoje_pedidos": set()})
+            ch = by_ch.setdefault(ln.marketplace, _new_channel())
             ch["faturamento_c"] += ln.total_c
             ch["lucro_c"] += ln.lucro_c
+            ch["imposto_c"] += ln.imposto_c
             ch["pedidos"].add(ln.order_key)
             if ln.day == today:
                 ch["hoje_c"] += ln.total_c
+                ch["hoje_lucro_c"] += ln.lucro_c
                 ch["hoje_pedidos"].add(ln.order_key)
+    counts = {name: (len(c["pedidos"]), len(c["hoje_pedidos"])) for name, c in by_ch.items()}
+
+    if live:  # Mercado Livre do painel v1
+        t, h = live["totals"], live["hoje"]
+        ml = by_ch[ML]
+        ml.update(faturamento_c=t["bruto_c"], lucro_c=t["lucro_c"], imposto_c=t["imposto_c"],
+                  hoje_c=h["bruto_c"], hoje_lucro_c=h["lucro_c"])
+        counts[ML] = (t["vendas"], h["vendas"])
+        cancel_month += t["canceladas"]
+        days = {r["day"]: r for r in live.get("rolling") or []}
+        days.update({r["day"]: r for r in live.get("daily") or []})
+        for key, r in days.items():
+            d = date.fromisoformat(key)
+            daily[d][ML] = r["bruto_c"]
+            daily_lucro[d] += r["lucro_c"]
 
     ads_by_mk = {m["marketplace"]: dict(m) for m in ((ads or {}).get("totais") or {}).get("por_marketplace") or []}
-    jodda_ml_c = to_cents((ads_by_mk.get("Mercado Livre") or {}).get("gasto")) or 0
-    jodda_ml_rev_c = to_cents((ads_by_mk.get("Mercado Livre") or {}).get("receita_ads")) or 0
-    if live_ml:
-        ads_by_mk.setdefault("Mercado Livre", {"marketplace": "Mercado Livre"})["gasto"] = live_ml["investimento_c"] / 100
+    jodda_ml_c = to_cents((ads_by_mk.get(ML) or {}).get("gasto")) or 0
+    jodda_ml_rev_c = to_cents((ads_by_mk.get(ML) or {}).get("receita_ads")) or 0
+    if live_ads:
+        ads_by_mk.setdefault(ML, {"marketplace": ML})["gasto"] = live_ads["investimento_c"] / 100
     month_total = sum(c["faturamento_c"] for c in by_ch.values())
     channels = []
     for name, c in by_ch.items():
@@ -100,13 +136,14 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
         channels.append({
             "marketplace": name,
             "faturamento_c": c["faturamento_c"],
-            "pedidos": len(c["pedidos"]),
+            "pedidos": counts[name][0],
             "lucro_c": c["lucro_c"],
             "margem_bp": bp(c["lucro_c"], c["faturamento_c"]),
             "participacao_bp": bp(c["faturamento_c"], month_total),
             "hoje_c": c["hoje_c"],
-            "hoje_pedidos": len(c["hoje_pedidos"]),
+            "hoje_pedidos": counts[name][1],
             "ads_c": to_cents(a.get("gasto")) or 0,
+            "fonte": "ao vivo" if name == ML and live else "jodda",
         })
     channels.sort(key=lambda c: (CHANNELS.index(c["marketplace"]) if c["marketplace"] in CHANNELS else 99))
 
@@ -117,7 +154,7 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
         rolling.append({"day": d.isoformat(), "total_c": sum(per.values()), "lucro_c": daily_lucro.get(d, 0),
                         "por_canal": {c: per.get(c, 0) for c in CHANNELS}})
 
-    # Últimas vendas (agrupa os itens de um mesmo pedido)
+    # --- últimas vendas: pedidos da Jodda (itens agrupados) + ML do painel v1 -------------------------
     feed, seen = [], set()
     for ln in reversed(lines):
         if ln.status != APPROVED or (ln.marketplace, ln.order_key) in seen:
@@ -132,31 +169,54 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
             "title": ln.descricao, "sku": ln.sku, "qtd": sum(x.quantidade for x in same),
             "bruto_c": total, "lucro_c": lucro, "margem_bp": bp(lucro, total), "logistic_type": ln.logistica,
         })
-        if len(feed) >= 6:
+        if len(feed) >= FEED_SIZE:
             break
+    if live:
+        for f in live.get("feed") or []:
+            if f.get("ts"):
+                feed.append({**f, "order_id": f"{ML}:{f.get('order_id')}", "grupo": f"{ML}:{f.get('grupo') or f.get('order_id')}",
+                             "marketplace": ML})
+        feed.sort(key=lambda f: datetime.fromisoformat(f["ts"]), reverse=True)
+        feed = feed[:FEED_SIZE]
 
-    # --- KPIs do mês (Jodda) ---------------------------------------------------
+    # --- KPIs do mês --------------------------------------------------------------------------------
     m = mes or {}
-    fat_c = to_cents(m.get("faturamento")) if mes else month_total
     ads_m = m.get("ads") or {}
     jodda_ads_c = sum(to_cents(ads_m.get(k)) or 0 for k in ("ml", "shopee", "amazon"))
-    # Lucro antes do Ads: o da Jodda já vem com o Ads (até ontem) descontado; soma de volta
-    lucro_antes_c = (to_cents(m.get("lucro")) or 0) + jodda_ads_c if mes else sum(c["lucro_c"] for c in by_ch.values())
-    ads_c = jodda_ads_c - (to_cents(ads_m.get("ml")) or 0) + live_ml["investimento_c"] if live_ml else jodda_ads_c
-    lucro_c = lucro_antes_c - ads_c if mes else lucro_antes_c
-    proj_c = to_cents(m.get("previsao_mes"))
-    totals = {
-        "faturamento_c": fat_c or 0,
-        "pedidos": m.get("pedidos", sum(len(c["pedidos"]) for c in by_ch.values())),
-        "ticket_medio_c": to_cents(m.get("ticket_medio")),
-        "unidades": m.get("unidades"),
-        "lucro_c": lucro_c,  # com Ads (ML ao vivo quando disponível)
+    ml_ads_c = live_ads["investimento_c"] if live_ads else (to_cents(ads_m.get("ml")) or 0)
+    ads_c = jodda_ads_c - (to_cents(ads_m.get("ml")) or 0) + ml_ads_c
+    pedidos_mes = sum(n for n, _ in counts.values())
+    if live or not mes:
+        # Soma dos canais (ML do v1 + pedidos da Jodda dos demais)
+        fat_c = month_total
+        lucro_antes_c = sum(c["lucro_c"] for c in by_ch.values())
+        totals = {
+            "faturamento_c": fat_c, "pedidos": pedidos_mes,
+            "ticket_medio_c": fat_c // pedidos_mes if pedidos_mes else None,
+            "unidades": None,
+            "margem_bp": bp(lucro_antes_c, fat_c),
+            "imposto_c": sum(c["imposto_c"] for c in by_ch.values()),
+        }
+    else:
+        # v1 fora do ar: os resumos da Jodda (lucro dela já vem com o Ads até ontem descontado)
+        fat_c = to_cents(m.get("faturamento")) or 0
+        lucro_antes_c = (to_cents(m.get("lucro")) or 0) + jodda_ads_c
+        totals = {
+            "faturamento_c": fat_c, "pedidos": m.get("pedidos", pedidos_mes),
+            "ticket_medio_c": to_cents(m.get("ticket_medio")), "unidades": m.get("unidades"),
+            "margem_bp": pct_bp(m.get("margem_pct")),
+            "imposto_c": to_cents(m.get("imposto")),
+        }
+    lucro_c = lucro_antes_c - ads_c
+    totals.update({
+        "lucro_c": lucro_c,  # com Ads
         "lucro_antes_ads_c": lucro_antes_c,
-        "margem_bp": pct_bp(m.get("margem_pct")) if mes else bp(lucro_c, fat_c),  # antes do Ads
-        "margem_pos_ads_bp": bp(lucro_c, fat_c) if mes else None,
-        "imposto_c": to_cents(m.get("imposto")),
+        "margem_pos_ads_bp": bp(lucro_c, fat_c),
         "cancelados_mes": cancel_month,
-    }
+    })
+
+    month_daily = {d: sum(per.values()) for d, per in daily.items() if first <= d <= last}
+    proj_c = projection(first, last, today, month_daily, totals["faturamento_c"])
     dias_restantes = (last - today).days + 1
     goal_block = {
         "goal_c": goal_c,
@@ -166,22 +226,34 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
         "falta_por_dia_c": (max(0, goal_c - totals["faturamento_c"]) // dias_restantes) if goal_c and dias_restantes else None,
         "dias_restantes": dias_restantes,
     }
-    h = hoje_s or {}
-    hoje = {
-        "bruto_c": to_cents(h.get("faturamento")) or 0,
-        "vendas": h.get("pedidos", 0),
-        "ticket_medio_c": to_cents(h.get("ticket_medio")),
-        "lucro_c": to_cents(h.get("lucro")) or 0,
-        "margem_bp": pct_bp(h.get("margem_pct")) if h.get("faturamento") else None,
-    }
+
+    if live or not hoje_s:
+        bruto = sum(c["hoje_c"] for c in by_ch.values())
+        vendas = sum(n for _, n in counts.values())
+        lucro_h = sum(c["hoje_lucro_c"] for c in by_ch.values())
+        hoje = {"bruto_c": bruto, "vendas": vendas, "ticket_medio_c": bruto // vendas if vendas else None,
+                "lucro_c": lucro_h, "margem_bp": bp(lucro_h, bruto)}
+    else:
+        h = hoje_s
+        hoje = {
+            "bruto_c": to_cents(h.get("faturamento")) or 0,
+            "vendas": h.get("pedidos", 0),
+            "ticket_medio_c": to_cents(h.get("ticket_medio")),
+            "lucro_c": to_cents(h.get("lucro")) or 0,
+            "margem_bp": pct_bp(h.get("margem_pct")) if h.get("faturamento") else None,
+        }
+
     at = (ads or {}).get("totais") or {}
-    invest_c = (to_cents(at.get("gasto_total")) or 0) - jodda_ml_c + live_ml["investimento_c"] if live_ml and ads else (to_cents(at.get("gasto_total")) or ads_c)
+    if ads:
+        invest_c = (to_cents(at.get("gasto_total")) or 0) - (jodda_ml_c if live_ads else 0) + (ml_ads_c if live_ads else 0)
+    else:
+        invest_c = ads_c
     receita_c = to_cents(at.get("receita_ads_total"))
-    if live_ml and live_ml.get("receita_ads_c") is not None:
-        receita_c = (receita_c or 0) - jodda_ml_rev_c + int(live_ml["receita_ads_c"])
+    if live_ads and live_ads.get("receita_ads_c") is not None:
+        receita_c = (receita_c or 0) - jodda_ml_rev_c + int(live_ads["receita_ads_c"])
     ads_block = {
-        "disponivel": bool(ads) or bool(live_ml),
-        "fonte_ml": "ao vivo" if live_ml else "jodda",
+        "disponivel": bool(ads) or bool(live_ads),
+        "fonte_ml": "ao vivo" if live_ads else "jodda",
         "investimento_c": invest_c,
         "receita_ads_c": receita_c,
         "acos_bp": bp(invest_c, receita_c),
@@ -191,6 +263,7 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
     }
     return {
         "month": month_key(first), "today": today.isoformat(), "settings": settings,
+        "fonte_ml": "ao vivo" if live else "jodda",
         "totals": totals, "goal": goal_block, "hoje": hoje, "ads": ads_block,
         "channels": channels, "rolling": rolling, "feed": feed,
         "top_produtos": (m.get("top_produtos") or [])[:5],
