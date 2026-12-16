@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import logoUrl from "../assets/kavria-logo-h.png";
 import { marginTone } from "../lib/format";
 import { GoalRing, StackedBarChart, type Guide } from "./charts";
-import { ago, brl, brlCents, clock, hhmm, longDate, pctTv } from "./fmt";
+import { LOGISTIC, ago, brl, brlCents, clock, hhmm, longDate, pctTv } from "./fmt";
 import { soundFor, useSaleSounds } from "./sounds";
 import "./tv.css";
 
@@ -404,7 +404,14 @@ function Feed({ data, newIds }: { data: Snapshot; newIds: Set<string> }) {
             <span className="v2-badge" style={{ ["--ch" as string]: chColor(f.marketplace) }}>{chName(f.marketplace)}</span>
             <div style={{ minWidth: 0 }}>
               <div className="tv-feed-title tv-truncate">{f.title ?? f.sku}</div>
-              <div className="tv-feed-meta tv-truncate">{f.qtd > 1 ? `${f.qtd} un · ` : ""}{f.sku}</div>
+              <div className="tv-feed-meta tv-truncate">
+                {f.marketplace === "Mercado Livre" && f.logistic_type && (
+                  <span className={`tv-badge${f.logistic_type === "fulfillment" ? " tv-badge-full"
+                    : f.logistic_type === "self_service" ? " tv-badge-flex" : ""}`}>
+                    {LOGISTIC[f.logistic_type] ?? f.logistic_type}
+                  </span>
+                )}
+                {f.qtd > 1 ? `${f.qtd} un · ` : ""}{f.sku}</div>
             </div>
             <div className="tv-feed-values">
               <div className="tv-feed-value">{brlCents(f.bruto_c)}</div>
