@@ -87,7 +87,7 @@ async def test_tv_data_combines_jodda_kpis_and_channels():
     async with SessionLocal() as s:
         s.add(MonthlyGoal(month=TODAY.strftime("%Y-%m"), goal_c=100000))
         await s.commit()
-        assert (await s.execute(select(func.count()).select_from(JoddaSnapshot))).scalar_one() == 3
+        assert (await s.execute(select(func.count()).select_from(JoddaSnapshot))).scalar_one() == 4
         d = await tv_data(s, now_utc())
 
     t = d["totals"]
@@ -192,3 +192,47 @@ def test_projection_matches_v1_formula():
     daily = {date(2026, 12, 1): 2000, date(2026, 12, 2): 4000, date(2026, 12, 3): 1000}
     assert projection(first, last, date(2026, 12, 3), daily, 7000) == 7000 + 3000 * 28
     assert projection(first, last, date(2026, 12, 1), daily, 2000) is None
+
+
+async def _products(payload: dict, v1: dict | None = None) -> list[dict]:
+    respx.get(f"{API}/pedidos").mock(return_value=page([
+        line("1", sku="CARO", total=500, lucro=100),
+        line("2", sku="CAPA", total=100, lucro=50), line("3", sku="CAPA", mk="Shopee", total=80, lucro=40),
+        line("4", sku="CAPA", total=100, lucro=50, status="Cancelado"),
+    ]))
+    respx.get(f"{API}/ads/resumo", params={"nivel": "produto"}).mock(return_value=httpx.Response(200, json=payload))
+    _mock_summaries(ml_ads=60.0)
+    if v1:
+        respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(200, json=v1))
+    await sync_orders()
+    await refresh_summaries()
+    if v1:
+        assert await refresh_v1()
+    async with SessionLocal() as s:
+        return (await tv_data(s, now_utc()))["produtos_lucro"]
+
+
+def _ads_produto(start) -> dict:
+    return {"periodo": {"start_date": start.isoformat()}, "linhas": [{"chave": "CARO", "gasto": 45.0}, {"chave": "CAPA", "gasto": 15.0}],
+            "totais": {"por_marketplace": [{"marketplace": "Mercado Livre", "gasto": 60.0}]}}
+
+
+@respx.mock
+async def test_top_products_ranked_by_profit_after_own_ads():
+    """CARO lucra mais antes do Ads (100 x 90), mas CAPA (ML + Shopee, sem o cancelado) ganha depois dele."""
+    top = await _products(_ads_produto(TODAY.replace(day=1)))
+    assert [(p["sku"], p["lucro_c"], p["ads_c"], p["unidades"]) for p in top] == [("CAPA", 7500, 1500, 2), ("CARO", 5500, 4500, 1)]
+    assert top[0]["margem_bp"] == round(7500 * 10000 / 18000)
+
+
+@respx.mock
+async def test_top_products_spread_todays_live_ads():
+    """O v1 já tem R$ 80 de Ads e a Jodda R$ 60: os R$ 20 de hoje vão 75% / 25%, como o gasto do mês."""
+    top = await _products(_ads_produto(TODAY.replace(day=1)), _v1_snapshot(ads_c=8000))
+    assert {p["sku"]: p["ads_c"] for p in top} == {"CAPA": 2000, "CARO": 6000}
+
+
+@respx.mock
+async def test_top_products_ignore_last_month_ads():
+    top = await _products(_ads_produto(TODAY.replace(day=1) - timedelta(days=1)))
+    assert all(p["ads_c"] == 0 for p in top)

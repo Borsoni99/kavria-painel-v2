@@ -28,9 +28,10 @@ PAGE = 100
 MONEY = {"total": "total_c", "comissao": "comissao_c", "frete": "frete_c", "desconto": "desconto_c",
          "custo": "custo_c", "imposto": "imposto_c", "lucro": "lucro_c", "repasse": "repasse_c"}
 SUMMARIES = {
-    "vendas_mes": ("/vendas/resumo", {"periodo": "mes_atual", "incluir_serie_diaria": True, "incluir_top_produtos": 5}),
+    "vendas_mes": ("/vendas/resumo", {"periodo": "mes_atual", "incluir_serie_diaria": True, "incluir_top_produtos": 0}),
     "vendas_hoje": ("/vendas/resumo", {"periodo": "hoje", "incluir_serie_diaria": False, "incluir_top_produtos": 0}),
     "ads_mes": ("/ads/resumo", {"periodo": "mes_atual", "nivel": "conta"}),
+    "ads_produto": ("/ads/resumo", {"periodo": "mes_atual", "nivel": "produto", "limite": 50}),
 }
 
 

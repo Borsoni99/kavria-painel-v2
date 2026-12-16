@@ -29,7 +29,7 @@ type Snapshot = {
   channels: Channel[];
   rolling: { day: string; total_c: number; lucro_c: number; por_canal: Record<string, number> }[];
   feed: FeedItem[];
-  top_produtos: { sku: string; descricao: string; faturamento: number; unidades: number; margem_pct: number | null }[];
+  produtos_lucro: { sku: string; descricao: string; unidades: number; lucro_c: number; ads_c: number; margem_bp: number | null }[];
   status: { last_sync_at: string | null; consecutive_errors: number; account_connected: boolean; reauth_required: boolean };
 };
 
@@ -418,11 +418,11 @@ function Feed({ data, newIds }: { data: Snapshot; newIds: Set<string> }) {
 }
 
 function TopProducts({ data }: { data: Snapshot }) {
-  const rows = data.top_produtos.slice(0, 4);
-  const max = Math.max(1, ...rows.map((r) => r.faturamento));
+  const rows = data.produtos_lucro.slice(0, 4);
+  const max = Math.max(1, ...rows.map((r) => r.lucro_c));
   return (
     <div className="tv-card">
-      <div className="tv-label">Mais vendidos · mês</div>
+      <div className="tv-card-head"><div className="tv-label">Maior lucro · mês</div><div className="tv-legend-note">já com Ads</div></div>
       <div className="v2-top">
         {rows.length === 0 && <div className="tv-empty">Sem dados ainda</div>}
         {rows.map((p, i) => (
@@ -430,11 +430,11 @@ function TopProducts({ data }: { data: Snapshot }) {
             <span className="v2-top-rank">{i + 1}</span>
             <div style={{ minWidth: 0 }}>
               <div className="tv-truncate v2-top-name">{p.descricao}</div>
-              <div className="v2-top-bar"><div style={{ width: `${(p.faturamento / max) * 100}%` }} /></div>
+              <div className="v2-top-bar"><div style={{ width: `${Math.max(0, (p.lucro_c / max) * 100)}%` }} /></div>
             </div>
             <div className="v2-top-values">
-              <div>{brl(Math.round(p.faturamento * 100))}</div>
-              <span>{intBR(p.unidades)} un · {p.margem_pct === null ? "—" : `${p.margem_pct.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%`}</span>
+              <div>{brl(p.lucro_c)}</div>
+              <span>{intBR(p.unidades)} un · Ads {brl(p.ads_c)} · {pctTv(p.margem_bp)}</span>
             </div>
           </div>
         ))}

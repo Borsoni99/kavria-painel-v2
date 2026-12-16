@@ -4,10 +4,11 @@ Mercado Livre: AO VIVO do painel v1 (mês, hoje, dia a dia, últimas vendas, Ads
 até 2 h de atraso, não vê cancelamentos e soma o frete pago pelo comprador ao faturamento.
 Shopee, TikTok Shop e Amazon: os pedidos da Jodda guardados aqui (lucro antes do Ads) e o Ads dela.
 Se o painel v1 não responder, tudo volta para os números da Jodda (resumos do mês e de hoje).
+Produtos com maior lucro: pedidos da Jodda dos 4 canais (o v1 não expõe lucro por produto) − Ads do produto.
 Projeção do mês: a mesma fórmula do painel v1 (realizado + média dos dias completos × dias restantes).
 Valores em centavos (_c) e pontos-base (_bp).
 """
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
@@ -26,6 +27,7 @@ DEFAULT_SETTINGS = {
 APPROVED = "Aprovado"
 V1_MAX_AGE_S = 300  # o v1 é lido a cada 30 s; mais velho que isso, considera fora do ar
 FEED_SIZE = 6
+TOP_PRODUTOS = 5
 
 
 def bp(num: float | None, den: float | None) -> int | None:
@@ -66,6 +68,43 @@ def _new_channel() -> dict:
             "hoje_pedidos": set(), "imposto_c": 0}
 
 
+def produtos_lucro(lines: list[OrderLine], first: date, last: date, ads_prod: dict | None,
+                   ads_ml_c: int | None) -> list[dict]:
+    """Produtos (SKU, todos os canais somados) com maior lucro no mês, já descontado o Ads de cada um.
+
+    O Ads por produto é o da Jodda, que só fecha no dia seguinte. Com o gasto ao vivo do ML (ads_ml_c), o
+    que falta (o gasto de hoje) é dividido entre os produtos na proporção do que cada um gastou no mês."""
+    prod: dict[str, dict] = {}
+    for ln in lines:
+        if ln.status != APPROVED or not first <= ln.day <= last:
+            continue
+        p = prod.setdefault(ln.sku, {"faturamento_c": 0, "lucro_antes_c": 0, "unidades": 0, "nomes": Counter()})
+        p["faturamento_c"] += ln.total_c
+        p["lucro_antes_c"] += ln.lucro_c
+        p["unidades"] += ln.quantidade
+        p["nomes"][ln.descricao or ln.sku] += 1
+
+    data = ads_prod or {}
+    if (data.get("periodo") or {}).get("start_date") != first.isoformat():
+        data = {}  # resumo do mês passado (virada do mês)
+    spend = {r["chave"]: to_cents(r.get("gasto")) or 0 for r in data.get("linhas") or []}
+    total = sum(spend.values())
+    gasto_ml = next((to_cents(m.get("gasto")) or 0 for m in (data.get("totais") or {}).get("por_marketplace") or []
+                     if m["marketplace"] == ML), 0)
+    falta = max(0, ads_ml_c - gasto_ml) if ads_ml_c is not None and gasto_ml else 0
+
+    out = []
+    for sku, p in prod.items():
+        gasto = spend.get(sku, 0)
+        ads_c = gasto + (round(falta * gasto / total) if total else 0)
+        lucro = p["lucro_antes_c"] - ads_c
+        out.append({"sku": sku, "descricao": p["nomes"].most_common(1)[0][0], "unidades": p["unidades"],
+                    "faturamento_c": p["faturamento_c"], "lucro_antes_ads_c": p["lucro_antes_c"], "ads_c": ads_c,
+                    "lucro_c": lucro, "margem_bp": bp(lucro, p["faturamento_c"])})
+    out.sort(key=lambda p: -p["lucro_c"])
+    return out[:TOP_PRODUTOS]
+
+
 async def tv_data(session: AsyncSession, now: datetime) -> dict:
     today = now.astimezone(TZ).date()
     first, last = _month_bounds(today)
@@ -85,6 +124,8 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
     since = min(first, today - timedelta(days=29))
     lines = list((await session.execute(
         select(OrderLine).where(OrderLine.day >= since).order_by(OrderLine.sale_ts))).scalars())
+    ads_prod, _ = await _snap(session, "ads_produto")
+    top = produtos_lucro(lines, first, last, ads_prod, live_ads["investimento_c"] if live_ads else None)
     if live:
         lines = [ln for ln in lines if ln.marketplace != ML]
     by_ch = {c: _new_channel() for c in CHANNELS}
@@ -266,6 +307,6 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
         "fonte_ml": "ao vivo" if live else "jodda",
         "totals": totals, "goal": goal_block, "hoje": hoje, "ads": ads_block,
         "channels": channels, "rolling": rolling, "feed": feed,
-        "top_produtos": (m.get("top_produtos") or [])[:5],
+        "produtos_lucro": top,
         "avisos": m.get("avisos") or [], "summary_at": mes_at,
     }
