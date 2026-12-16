@@ -1,40 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import cashUrl from "../assets/sounds/cash-register.mp3";
 import rainUrl from "../assets/sounds/money-rain.mp3";
-import amazonUrl from "../assets/sounds/amazon.mp3";
-import mlUrl from "../assets/sounds/mercado-livre.mp3";
-import shopeeUrl from "../assets/sounds/shopee.wav";
-import tiktokUrl from "../assets/sounds/tiktok.wav";
+import cashAmazon from "../assets/sounds/vendas/cash-amazon.wav";
+import cashMl from "../assets/sounds/vendas/cash-ml.wav";
+import cashShopee from "../assets/sounds/vendas/cash-shopee.wav";
+import cashTiktok from "../assets/sounds/vendas/cash-tiktok.wav";
+import rainAmazon from "../assets/sounds/vendas/rain-amazon.wav";
+import rainMl from "../assets/sounds/vendas/rain-ml.wav";
+import rainShopee from "../assets/sounds/vendas/rain-shopee.wav";
+import rainTiktok from "../assets/sounds/vendas/rain-tiktok.wav";
 
-// level nivela os arquivos entre si (uns foram gravados bem mais altos que outros)
-const SOUNDS = {
-  cash: { url: cashUrl, level: 1 },
-  rain: { url: rainUrl, level: 1 },
-  ml: { url: mlUrl, level: 0.55 },
-  shopee: { url: shopeeUrl, level: 1 },
-  amazon: { url: amazonUrl, level: 1 },
-  tiktok: { url: tiktokUrl, level: 1 },
-} as const;
-export type SoundKind = keyof typeof SOUNDS;
-
-const CHANNEL_SOUND: Record<string, SoundKind> = {
-  "Mercado Livre": "ml", Shopee: "shopee", Amazon: "amazon", "Tiktok Shop": "tiktok",
+// Dinheiro + marketplace num arquivo só (volumes já nivelados): na TV, o segundo de dois áudios
+// separados podia não tocar. Os originais de cada canal ficam em assets/sounds.
+const SALE_SOUND: Record<string, { cash: string; rain: string }> = {
+  "Mercado Livre": { cash: cashMl, rain: rainMl },
+  Shopee: { cash: cashShopee, rain: rainShopee },
+  Amazon: { cash: cashAmazon, rain: rainAmazon },
+  "Tiktok Shop": { cash: cashTiktok, rain: rainTiktok },
 };
+const TEST_KEYS = Object.keys(SALE_SOUND); // teclas 1 a 4 na página da TV tocam o som de cada canal
 const MAX_QUEUED_SALES = 5; // evita uma sequência longa depois de uma reconexão
-const STUCK_MS = 8000; // nenhum som passa de 4 s: se não terminou até aqui, segue para o próximo
+const STUCK_MS = 12000; // nenhum som passa de 8 s: se não terminou até aqui, segue para o próximo
 
-/** Primeiro o dinheiro (abaixo do corte = caixa registradora; a partir dele = chuva de dinheiro), depois o canal. */
-export function soundsFor(marketplace: string, valueC: number, thresholdC: number): SoundKind[] {
-  const money: SoundKind = valueC >= thresholdC ? "rain" : "cash";
-  const channel = CHANNEL_SOUND[marketplace];
-  return channel ? [money, channel] : [money];
+/** Venda abaixo do corte = caixa registradora; a partir do corte = chuva de dinheiro. Depois, o som do canal. */
+export function soundFor(marketplace: string, valueC: number, thresholdC: number): string {
+  const money = valueC >= thresholdC ? "rain" : "cash";
+  return SALE_SOUND[marketplace]?.[money] ?? (money === "rain" ? rainUrl : cashUrl);
 }
 
 /** Toca um som e só resolve quando ele termina. Rejeita se o navegador bloquear o áudio. */
-function playToEnd(kind: SoundKind, volume: number): Promise<void> {
+function playToEnd(url: string, volume: number): Promise<void> {
   return new Promise((resolve, reject) => {
-    const audio = new Audio(SOUNDS[kind].url);
-    audio.volume = Math.max(0, Math.min(1, volume)) * SOUNDS[kind].level;
+    const audio = new Audio(url);
+    audio.volume = Math.max(0, Math.min(1, volume));
     const stuck = window.setTimeout(resolve, STUCK_MS);
     const finish = (then: () => void) => { window.clearTimeout(stuck); then(); };
     audio.onended = () => finish(resolve);
@@ -71,7 +69,7 @@ export function useSaleSounds(enabled: boolean, volume: number) {
     const unlock = () => {
       setBlocked((wasBlocked) => {
         // Toca dentro do próprio gesto: é isso que libera o áudio no navegador
-        if (wasBlocked) void playToEnd("cash", volumeRef.current).catch(() => undefined);
+        if (wasBlocked) void playToEnd(cashUrl, volumeRef.current).catch(() => undefined);
         return false;
       });
     };
@@ -83,25 +81,22 @@ export function useSaleSounds(enabled: boolean, volume: number) {
     };
   }, [enabled]);
 
-  const queue = useRef<SoundKind[][]>([]);
+  const queue = useRef<string[]>([]);
   const running = useRef(false);
 
-  /** Uma lista de sons por venda. Tudo em fila: nunca dois sons ao mesmo tempo, mesmo com vendas juntas. */
-  const play = useCallback(async (sales: SoundKind[][]) => {
-    queue.current = [...queue.current, ...sales].slice(0, MAX_QUEUED_SALES);
+  /** Um som por venda, em fila: nunca dois ao mesmo tempo, mesmo com vendas juntas. */
+  const play = useCallback(async (urls: string[]) => {
+    queue.current = [...queue.current, ...urls].slice(0, MAX_QUEUED_SALES);
     if (running.current) return;
     running.current = true;
     try {
-      for (let sale = queue.current.shift(); sale; sale = queue.current.shift()) {
-        for (const kind of sale) {
-          try {
-            await playToEnd(kind, volumeRef.current);
-          } catch (e) {
-            if (e instanceof DOMException && e.name === "NotAllowedError") {
-              setBlocked(true);
-              queue.current = []; // sem áudio liberado, não acumula vendas antigas
-              return;
-            }
+      for (let url = queue.current.shift(); url; url = queue.current.shift()) {
+        try {
+          await playToEnd(url, volumeRef.current);
+        } catch (e) {
+          if (e instanceof DOMException && e.name === "NotAllowedError") {
+            setBlocked(true);
+            queue.current = []; // sem áudio liberado, não acumula vendas antigas
           }
         }
       }
@@ -109,6 +104,15 @@ export function useSaleSounds(enabled: boolean, volume: number) {
       running.current = false;
     }
   }, []);
+
+  useEffect(() => {
+    const test = (e: KeyboardEvent) => {
+      const channel = TEST_KEYS[Number(e.key) - 1];
+      if (channel) void play([soundFor(channel, 0, 1)]);
+    };
+    window.addEventListener("keydown", test);
+    return () => window.removeEventListener("keydown", test);
+  }, [play]);
 
   return { blocked, play };
 }
