@@ -18,7 +18,6 @@ const SALE_SOUND: Record<string, { cash: string; rain: string }> = {
   Amazon: { cash: cashAmazon, rain: rainAmazon },
   "Tiktok Shop": { cash: cashTiktok, rain: rainTiktok },
 };
-const TEST_KEYS = Object.keys(SALE_SOUND); // teclas 1 a 4 na página da TV tocam o som de cada canal
 const MAX_QUEUED_SALES = 5; // evita uma sequência longa depois de uma reconexão
 const STUCK_MS = 12000; // nenhum som passa de 8 s: se não terminou até aqui, segue para o próximo
 
@@ -104,15 +103,6 @@ export function useSaleSounds(enabled: boolean, volume: number) {
       running.current = false;
     }
   }, []);
-
-  useEffect(() => {
-    const test = (e: KeyboardEvent) => {
-      const channel = TEST_KEYS[Number(e.key) - 1];
-      if (channel) void play([soundFor(channel, 0, 1)]);
-    };
-    window.addEventListener("keydown", test);
-    return () => window.removeEventListener("keydown", test);
-  }, [play]);
 
   return { blocked, play };
 }
