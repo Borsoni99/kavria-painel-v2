@@ -3,7 +3,7 @@ import logoUrl from "../assets/kavria-logo-h.png";
 import { marginTone } from "../lib/format";
 import { GoalRing, StackedBarChart, type Guide } from "./charts";
 import { LOGISTIC, ago, brl, brlCents, clock, hhmm, longDate, pctTv } from "./fmt";
-import { soundFor, useSaleSounds } from "./sounds";
+import { soundsFor, useSaleSounds } from "./sounds";
 import "./tv.css";
 
 // ---------------------------------------------------------------- tipos do snapshot (backend: finance/tv_data.py)
@@ -113,8 +113,8 @@ export default function TvPage() {
           setNewIds(new Set(fresh));
           window.setTimeout(() => setNewIds(new Set()), 7000);
           if (snap.settings.sound_enabled) {
-            const vals = snap.feed.filter((f) => fresh.includes(f.order_id)).reverse().map((f) => f.bruto_c);
-            playRef.current(vals.map((v) => soundFor(v, snap.settings.sound_threshold_c)));
+            const sales = snap.feed.filter((f) => fresh.includes(f.order_id)).reverse();
+            void playRef.current(sales.map((f) => soundsFor(f.marketplace, f.bruto_c, snap.settings.sound_threshold_c)));
           }
         }
       }
