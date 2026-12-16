@@ -13,7 +13,7 @@ const SOUNDS = {
   ml: { url: mlUrl, level: 0.55 },
   shopee: { url: shopeeUrl, level: 1 },
   amazon: { url: amazonUrl, level: 1 },
-  tiktok: { url: tiktokUrl, level: 0.7 },
+  tiktok: { url: tiktokUrl, level: 1 },
 } as const;
 export type SoundKind = keyof typeof SOUNDS;
 
