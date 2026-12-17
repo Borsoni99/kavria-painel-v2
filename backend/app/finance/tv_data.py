@@ -20,6 +20,7 @@ from app.utils import month_key, to_cents
 
 ML = "Mercado Livre"
 CHANNELS = [ML, "Shopee", "Amazon", "Tiktok Shop"]
+ADS_KEYS = {ML: "ml", "Shopee": "shopee", "Amazon": "amazon"}  # chaves de vendas/resumo → ads
 DEFAULT_SETTINGS = {
     "margin_green_bp": 2000, "margin_yellow_bp": 1000,
     "sound_enabled": True, "sound_threshold_c": 10000, "sound_volume": 80,
@@ -168,6 +169,11 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
     ads_by_mk = {m["marketplace"]: dict(m) for m in ((ads or {}).get("totais") or {}).get("por_marketplace") or []}
     jodda_ml_c = to_cents((ads_by_mk.get(ML) or {}).get("gasto")) or 0
     jodda_ml_rev_c = to_cents((ads_by_mk.get(ML) or {}).get("receita_ads")) or 0
+    # O gasto por canal vem de vendas/resumo: ele inclui o que a Jodda não consegue ligar a um produto (na
+    # Shopee, "nao_atribuido"), que falta em ads/resumo. Assim o card de Ads bate com o Ads descontado do lucro.
+    for name, key in ADS_KEYS.items():
+        if ((mes or {}).get("ads") or {}).get(key) is not None:
+            ads_by_mk.setdefault(name, {"marketplace": name})["gasto"] = mes["ads"][key]
     if live_ads:
         ads_by_mk.setdefault(ML, {"marketplace": ML})["gasto"] = live_ads["investimento_c"] / 100
     month_total = sum(c["faturamento_c"] for c in by_ch.values())
@@ -285,7 +291,7 @@ async def tv_data(session: AsyncSession, now: datetime) -> dict:
         }
 
     at = (ads or {}).get("totais") or {}
-    if ads:
+    if ads and not ads_m:  # sem o resumo de vendas, só resta o total de ads/resumo
         invest_c = (to_cents(at.get("gasto_total")) or 0) - (jodda_ml_c if live_ads else 0) + (ml_ads_c if live_ads else 0)
     else:
         invest_c = ads_c

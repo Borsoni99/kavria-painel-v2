@@ -236,3 +236,26 @@ async def test_top_products_spread_todays_live_ads():
 async def test_top_products_ignore_last_month_ads():
     top = await _products(_ads_produto(TODAY.replace(day=1) - timedelta(days=1)))
     assert all(p["ads_c"] == 0 for p in top)
+
+
+@respx.mock
+async def test_shopee_ads_without_product_counts_in_card_and_profit():
+    """ads/resumo deixa fora da linha da Shopee o gasto "nao_atribuido"; o card usa o total, igual ao lucro."""
+    respx.get(f"{API}/pedidos").mock(return_value=page([line("2", mk="Shopee", total=50, lucro=20, hour=0)]))
+    respx.get(f"{API}/vendas/resumo").mock(return_value=httpx.Response(200, json={
+        "faturamento": 50.0, "pedidos": 1, "lucro": 4.0, "ads": {"ml": 10.0, "shopee": 6.0, "amazon": 0}}))
+    respx.get(f"{API}/ads/resumo").mock(return_value=httpx.Response(200, json={"totais": {
+        "gasto_total": 14.0, "receita_ads_total": 110.0, "nao_atribuido": {"18": 2.0}, "por_marketplace": [
+            {"marketplace": "Mercado Livre", "gasto": 10.0, "receita_ads": 80.0},
+            {"marketplace": "Shopee", "gasto": 4.0, "receita_ads": 30.0}]}}))
+    respx.get("http://v1.test/api/tv/snapshot").mock(return_value=httpx.Response(200, json=_v1_snapshot()))
+    await sync_orders()
+    await refresh_summaries()
+    assert await refresh_v1() is True
+    async with SessionLocal() as s:
+        d = await tv_data(s, now_utc())
+    a, t = d["ads"], d["totals"]
+    assert a["investimento_c"] == 2500 + 600 == t["lucro_antes_ads_c"] - t["lucro_c"]
+    assert {c["marketplace"]: c["gasto_c"] for c in a["por_canal"]} == {"Mercado Livre": 2500, "Shopee": 600}
+    assert {c["marketplace"]: c["ads_c"] for c in d["channels"]}["Shopee"] == 600
+    assert a["receita_ads_c"] == 12000 + 3000
