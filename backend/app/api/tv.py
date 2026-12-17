@@ -8,6 +8,7 @@ Acesso: sessão do admin ou `?key=TV_ACCESS_KEY` (o EventSource não envia cabe�
 import asyncio
 import json
 import logging
+from datetime import date
 
 from fastapi import APIRouter, HTTPException, Request
 from sse_starlette.sse import EventSourceResponse, ServerSentEvent
@@ -15,6 +16,7 @@ from sse_starlette.sse import EventSourceResponse, ServerSentEvent
 from app.api.auth import is_admin
 from app.config import FRONTEND_DIST, get_settings
 from app.db import SessionLocal
+from app.finance.shopee_sales import shopee_sales
 from app.finance.tv_data import tv_data
 from app.health import health
 from app.realtime import broadcaster
@@ -125,6 +127,16 @@ async def snapshot(request: Request, key: str | None = None):
         raise HTTPException(401, "chave da TV inválida")
     data, _ = await hub.current()
     return data
+
+
+@router.get("/shopee-sales")
+async def shopee_sales_for_v1(request: Request, date_from: date, date_to: date):
+    """Vendas da Shopee com o Ads rateado. Só para o painel v1, que se identifica com a chave da TV dele."""
+    expected, key = get_settings().v1_tv_key, request.headers.get("X-Panel-Key")
+    if not (expected and key and constant_time_equals(key, expected)):
+        raise HTTPException(401, "chave inválida")
+    async with SessionLocal() as session:
+        return await shopee_sales(session, date_from, date_to)
 
 
 @router.get("/stream")

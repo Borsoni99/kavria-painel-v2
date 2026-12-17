@@ -259,3 +259,45 @@ async def test_shopee_ads_without_product_counts_in_card_and_profit():
     assert {c["marketplace"]: c["gasto_c"] for c in a["por_canal"]} == {"Mercado Livre": 2500, "Shopee": 600}
     assert {c["marketplace"]: c["ads_c"] for c in d["channels"]}["Shopee"] == 600
     assert a["receita_ads_c"] == 12000 + 3000
+
+
+@respx.mock
+async def test_shopee_sales_allocate_daily_ads_for_v1():
+    """Ads do produto no dia rateado entre as vendas dele no dia; o resto vai para "sem venda"."""
+    from app.sources.jodda.sync import refresh_shopee_ads_days
+
+    respx.get(f"{API}/pedidos").mock(return_value=page([
+        line("A", mk="Shopee", sku="CAPA", total=100, lucro=30), line("B", mk="Shopee", sku="CAPA", total=50, lucro=15),
+        line("C", mk="Shopee", sku="CAPA", total=70, lucro=20, status="Cancelado"),
+        line("M", sku="CAPA", total=900, lucro=300),  # Mercado Livre: não entra
+    ]))
+    respx.get(f"{API}/vendas/resumo").mock(return_value=httpx.Response(200, json={}))
+
+    def ads(request):
+        q = request.url.params
+        if q["nivel"] != "produto" or "conta" not in q:
+            return httpx.Response(200, json={"linhas": [{"chave": "99", "marketplaces": ["Mercado Livre"]},
+                                                        {"chave": "18", "marketplaces": ["Shopee"]}]})
+        assert q["conta"] == "18" and q["inicio"] == q["fim"]
+        hoje = q["inicio"] == TODAY.isoformat()
+        return httpx.Response(200, json={
+            "linhas": [{"chave": "CAPA", "gasto": 10.0}, {"chave": "SEMVENDA", "gasto": 3.0}] if hoje else [],
+            "totais": {"nao_atribuido": {"18": 2.0} if hoje else {}}})
+
+    respx.get(f"{API}/ads/resumo").mock(side_effect=ads)
+    await sync_orders()
+    await refresh_summaries()
+    assert await refresh_shopee_ads_days() == TODAY.day
+    assert await refresh_shopee_ads_days() == min(TODAY.day, 4)  # depois, só os últimos dias
+
+    from app.main import app
+    url = f"/api/tv/shopee-sales?date_from={TODAY}&date_to={TODAY}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        assert (await c.get(url)).status_code == 401
+        assert (await c.get(url, headers={"X-Panel-Key": "chave-tv"})).status_code == 401
+        d = (await c.get(url, headers={"X-Panel-Key": "chave-v1"})).json()
+    rows = {r["order_id"]: r for r in d["rows"]}
+    assert set(rows) == {"A", "B", "C"} and d["ads_sem_venda_c"] == 500
+    assert (rows["A"]["ads_c"], rows["B"]["ads_c"], rows["C"]["ads_c"]) == (667, 333, 0)
+    assert rows["A"]["lucro_apos_ads_c"] == 3000 - 667 and rows["A"]["itens"][0]["vendas_dia"] == 2
+    assert rows["C"]["counted"] is False

@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 
 from app.config import TZ, get_settings
 from app.db import SessionLocal
+from app.finance.shopee_sales import ADS_DAY_PREFIX, SHOPEE
 from app.models import JoddaSnapshot, OrderLine
 from app.realtime import broadcaster
 from app.sources.jodda.client import JoddaError, jodda
@@ -33,6 +34,9 @@ SUMMARIES = {
     "ads_mes": ("/ads/resumo", {"periodo": "mes_atual", "nivel": "conta"}),
     "ads_produto": ("/ads/resumo", {"periodo": "mes_atual", "nivel": "produto", "limite": 50}),
 }
+
+SHOPEE_ADS_REDO_DAYS = 4
+SHOPEE_ADS_INTERVAL = 900
 
 
 def _parse_ts(value: str | None, day: date) -> datetime:
@@ -174,6 +178,35 @@ async def refresh_summaries(keys: list[str] | None = None) -> dict:
     return done
 
 
+async def refresh_shopee_ads_days() -> int:
+    """Gasto da Shopee por produto em cada dia (a Jodda só separa por dia numa consulta por dia).
+    Busca os dias que faltam desde o início da carga e refaz os últimos, que ainda podem mudar."""
+    async with SessionLocal() as session:
+        ads = await session.get(JoddaSnapshot, "ads_mes")
+        have = set((await session.execute(select(JoddaSnapshot.key).where(
+            JoddaSnapshot.key.startswith(ADS_DAY_PREFIX)))).scalars())
+    conta = next((r["chave"] for r in ((ads.data if ads else None) or {}).get("linhas") or []
+                  if r.get("marketplaces") == [SHOPEE]), None)
+    if not conta:
+        return 0  # sem venda nem Ads da Shopee no mês, ou o resumo ainda não chegou
+    today = now_utc().astimezone(TZ).date()
+    day, done = date.fromisoformat(get_settings().backfill_from), 0
+    while day <= today:
+        key = ADS_DAY_PREFIX + day.isoformat()
+        if key not in have or (today - day).days < SHOPEE_ADS_REDO_DAYS:
+            data = await jodda.get("/ads/resumo", {"inicio": day.isoformat(), "fim": day.isoformat(),
+                                                   "nivel": "produto", "conta": conta, "limite": 50})
+            solto = ((data.get("totais") or {}).get("nao_atribuido") or {}).get(conta)
+            value = {"sku": {r["chave"]: to_cents(r["gasto"]) for r in data.get("linhas") or [] if r.get("gasto")},
+                     "sem_produto_c": to_cents(solto) or 0}
+            async with SessionLocal() as session:
+                await session.merge(JoddaSnapshot(key=key, data=value, fetched_at=now_utc()))
+                await session.commit()
+            done += 1
+        day += timedelta(days=1)
+    return done
+
+
 def _v1_days(rows) -> list[dict]:
     return [{"day": r["day"], "bruto_c": int(r.get("bruto_c") or 0), "lucro_c": int(r.get("lucro_c") or 0),
              "vendas": int(r.get("vendas") or 0)} for r in rows or [] if r.get("day")]
@@ -246,6 +279,11 @@ async def v1_loop() -> None:
 async def summaries_loop() -> None:
     await asyncio.sleep(5)
     await _loop("resumos", refresh_summaries, get_settings().summary_interval_seconds)
+
+
+async def shopee_ads_loop() -> None:
+    await asyncio.sleep(30)  # depois do primeiro resumo, de onde sai o número da conta
+    await _loop("Ads da Shopee por dia", refresh_shopee_ads_days, SHOPEE_ADS_INTERVAL)
 
 
 async def order_count() -> int:
